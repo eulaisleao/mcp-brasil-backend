@@ -1,5 +1,5 @@
 """
-MCP Brasil API — entry point para Vercel serverless.
+MCP Brasil API — Vercel serverless entry point.
 
 Expõe o mcp-brasil de duas formas:
   1. /mcp   → endpoint MCP Streamable HTTP (para Claude, Cursor, etc.)
@@ -9,12 +9,10 @@ Expõe o mcp-brasil de duas formas:
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Body
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from mangum import Mangum
 
 logging.basicConfig(level=logging.INFO)
@@ -26,13 +24,11 @@ logger = logging.getLogger("mcp-brasil-api")
 app = FastAPI(
     title="MCP Brasil API",
     description=(
-        "REST API e MCP Streamable HTTP para 70 fontes de dados públicas brasileiras. "
-        "533 ferramentas cobrindo economia, legislação, transparência, judiciário, "
+        "REST API e MCP HTTP endpoint para 70 fontes de dados públicas brasileiras. "
+        "Powered by mcp-brasil: economia, legislação, transparência, judiciário, "
         "eleições, meio ambiente, saúde, educação e mais."
     ),
     version="0.1.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
 )
 
 app.add_middleware(
@@ -43,27 +39,38 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Monta o mcp-brasil como sub-app Starlette no caminho /mcp
+# Monta o mcp-brasil como sub-app MCP HTTP no caminho /mcp
 # ---------------------------------------------------------------------------
-_mcp_mounted = False
-
 def _mount_mcp() -> None:
-    global _mcp_mounted
-    if _mcp_mounted:
-        return
     try:
         from mcp_brasil.server import mcp as mcp_server  # type: ignore[import]
 
-        # FastMCP ≥ 3.x expõe um método para obter o ASGI app HTTP
-        mcp_asgi_app = mcp_server.http_app(path="/")
-        app.mount("/mcp", mcp_asgi_app)
-        _mcp_mounted = True
-        logger.info("mcp-brasil montado em /mcp")
+        # FastMCP ≥ 3.x expõe http_app() para obter o ASGI Streamable HTTP app
+        mcp_asgi = mcp_server.http_app(path="/")
+        app.mount("/mcp", mcp_asgi)
+        logger.info("mcp-brasil montado em /mcp (MCP Streamable HTTP)")
     except Exception as exc:
-        logger.warning("Não foi possível montar mcp-brasil: %s", exc)
+        logger.warning("Não foi possível montar endpoint /mcp: %s", exc)
 
 
 _mount_mcp()
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _get_registry():
+    """Retorna FeatureRegistry com todas as features descobertas."""
+    from mcp_brasil._shared.feature import FeatureRegistry  # type: ignore[import]
+
+    registry = FeatureRegistry()
+    registry.discover("mcp_brasil.data")
+    try:
+        registry.discover("mcp_brasil.agentes")
+    except Exception:
+        pass  # agentes é opcional
+    return registry
+
 
 # ---------------------------------------------------------------------------
 # Endpoints REST
@@ -92,49 +99,64 @@ async def health() -> dict[str, str]:
 
 
 @app.get("/api/tools", tags=["tools"])
-async def list_tools(area: str | None = None) -> dict[str, Any]:
-    """Lista todas as ferramentas disponíveis, opcionalmente filtradas por área."""
-    try:
-        from mcp_brasil.server import mcp as mcp_server  # type: ignore[import]
-        from mcp_brasil._shared.feature import FeatureRegistry  # type: ignore[import]
+async def list_tools(tag: str | None = None) -> dict[str, Any]:
+    """
+    Lista todas as features/APIs disponíveis.
 
-        registry = FeatureRegistry()
-        registry.discover()
+    - `tag` (opcional): filtra por tag (ex: `economia`, `legislativo`, `saude`)
+    """
+    try:
+        registry = _get_registry()
 
         features = []
-        for feat in registry.features:
-            if area and feat.area != area:
+        for feat_name, registered in registry.features.items():
+            meta = registered.meta
+            if tag and tag not in meta.tags:
                 continue
             features.append(
                 {
-                    "name": feat.name,
-                    "description": feat.description,
-                    "area": getattr(feat, "area", None),
-                    "requires_key": getattr(feat, "requires_key", False),
+                    "id": feat_name,
+                    "name": meta.name,
+                    "description": meta.description,
+                    "api_base": meta.api_base,
+                    "requires_auth": meta.requires_auth,
+                    "auth_env_var": meta.auth_env_var,
+                    "tags": meta.tags,
+                    "version": meta.version,
                 }
             )
 
-        return {"total": len(features), "features": features}
+        skipped = [
+            {"id": k, "reason": v}
+            for k, v in registry.skipped.items()
+            if "missing env var" not in v  # omite os de auth ausente na listagem
+        ]
+
+        return {
+            "total": len(features),
+            "features": features,
+            "skipped": skipped,
+        }
     except Exception as exc:
-        logger.error("Erro ao listar ferramentas: %s", exc)
+        logger.error("Erro ao listar features: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/api/areas", tags=["tools"])
 async def list_areas() -> dict[str, Any]:
-    """Lista as áreas temáticas disponíveis."""
+    """Lista as tags temáticas com contagem de features por tag."""
     try:
-        from mcp_brasil._shared.feature import FeatureRegistry  # type: ignore[import]
+        registry = _get_registry()
 
-        registry = FeatureRegistry()
-        registry.discover()
+        tag_counts: dict[str, int] = {}
+        for registered in registry.features.values():
+            for t in registered.meta.tags:
+                tag_counts[t] = tag_counts.get(t, 0) + 1
 
-        areas: dict[str, int] = {}
-        for feat in registry.features:
-            a = getattr(feat, "area", "outros") or "outros"
-            areas[a] = areas.get(a, 0) + 1
-
-        return {"areas": areas}
+        return {
+            "total_features": len(registry.features),
+            "tags": dict(sorted(tag_counts.items(), key=lambda x: -x[1])),
+        }
     except Exception as exc:
         logger.error("Erro ao listar áreas: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -146,24 +168,26 @@ async def call_tool(
     params: dict[str, Any] = Body(default={}),
 ) -> dict[str, Any]:
     """
-    Chama uma ferramenta do mcp-brasil pelo nome.
+    Chama uma ferramenta do mcp-brasil pelo nome completo (namespace + tool).
 
-    Exemplos de tool_name: `bacen_selic`, `ibge_localidades`, `camara_proposicoes`
+    O nome segue o padrão `<feature>_<tool>`, por exemplo:
+    - `bacen_selic` → taxa Selic
+    - `ibge_localidades` → localidades IBGE
+    - `camara_proposicoes` → proposições da Câmara
+
+    Envie os parâmetros no body como JSON.
     """
     try:
         from mcp_brasil.server import mcp as mcp_server  # type: ignore[import]
 
-        tool = mcp_server._tool_manager.get_tool(tool_name)  # type: ignore[attr-defined]
-        if tool is None:
-            raise HTTPException(status_code=404, detail=f"Ferramenta '{tool_name}' não encontrada.")
-
-        result = await tool.run(params)
+        result = await mcp_server.call_tool(tool_name, params)
         return {"tool": tool_name, "result": result}
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Erro ao chamar ferramenta %s: %s", tool_name, exc)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        detail = str(exc)
+        status = 404 if "not found" in detail.lower() else 500
+        raise HTTPException(status_code=status, detail=detail) from exc
 
 
 # ---------------------------------------------------------------------------
